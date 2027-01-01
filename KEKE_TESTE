@@ -1,0 +1,110 @@
+-- Teste independente, duas contas cadastradas.
+-- Não altera o jogo, não lê outros jogadores, não envia automaticamente dados.
+-- O usuário precisa clicar em "Enviar meu status" a cada teste.
+local Players = game:GetService("Players")
+local HttpService = game:GetService("HttpService")
+local me = Players.LocalPlayer
+if not me or (me.UserId ~= 197955820 and me.UserId ~= 12059155474) then
+    warn("Teste disponível somente para as contas cadastradas.")
+    return
+end
+local pg = me:WaitForChild("PlayerGui")
+local existing = pg:FindFirstChild("ETWOptInTest")
+if existing then existing:Destroy() end
+
+local endpoint = "https://vcjjupcylizqwyqmbydm.supabase.co/rest/v1/rpc/" .. (me.UserId == 12059155474 and "etw_test_report_shisui" or "etw_test_report")
+local publicKey = "sb_publishable_9duacCjAx1MZKcKBaz9IHg_iTZiaVzp"
+local http = request or http_request or (syn and syn.request)
+local gui = Instance.new("ScreenGui")
+gui.Name = "ETWOptInTest"
+gui.ResetOnSpawn = false
+gui.Parent = pg
+local panel = Instance.new("Frame")
+panel.Size = UDim2.fromOffset(330, 258)
+panel.Position = UDim2.new(0.5, -165, 0.5, -129)
+panel.BackgroundColor3 = Color3.fromRGB(24,27,31)
+panel.Parent = gui
+local function item(class, y, h, content)
+    local obj = Instance.new(class)
+    obj.Position = UDim2.fromOffset(12,y)
+    obj.Size = UDim2.new(1,-24,0,h)
+    obj.BackgroundColor3 = Color3.fromRGB(36,42,48)
+    obj.TextColor3 = Color3.fromRGB(243,243,245)
+    obj.Font = Enum.Font.Gotham
+    obj.TextSize = 13
+    obj.TextWrapped = true
+    obj.Text = content
+    obj.Parent = panel
+    return obj
+end
+item("TextLabel", 10, 30, "ETW · Teste de compartilhamento")
+item("TextLabel", 44, 48, "Ao enviar, você compartilha apenas os dados desta conta com seu painel Supabase.")
+local codeBox = item("TextBox", 96, 35, "")
+codeBox.PlaceholderText = "Código privado de ativação (24h)"
+codeBox.ClearTextOnFocus = false
+local send = item("TextButton", 137, 34, "Enviar meu status")
+local stop = item("TextButton", 175, 30, "Retirar compartilhamento")
+local status = item("TextLabel", 208, 37, "Nenhum dado enviado.")
+local busy = false
+local function values()
+    local info, rank = {}, {}
+    local function accept(k,v,r)
+        if type(v) == "number" and v == v and v >= 0 and v <= 1e30 and r > (rank[k] or 0) then
+            info[k],rank[k]=v,r
+        end
+    end
+    local function scan(name,v)
+        local n = name:lower():gsub("[%s_%-]","")
+        if n == "maxsize" or n == "maxtamanho" then accept("level",v,3)
+        elseif n:find("maxsize",1,true) or n:find("maxtamanho",1,true) then accept("level",v,2)
+        elseif (n:find("size",1,true) or n:find("tamanho",1,true)) and not n:find("max",1,true) then
+            accept("current",v,n == "size" and 3 or 1)
+        elseif n:find("multi",1,true) then accept("multi",v,1)
+        elseif n:find("eat",1,true) or n:find("comer",1,true) then accept("eat",v,1) end
+    end
+    for _,obj in ipairs(me:GetDescendants()) do
+        if obj:IsA("NumberValue") or obj:IsA("IntValue") then scan(obj.Name,obj.Value) end
+    end
+    for name,val in pairs(me:GetAttributes()) do scan(name,val) end
+    local humanoid = me.Character and me.Character:FindFirstChildOfClass("Humanoid")
+    if humanoid then accept("speed",humanoid.WalkSpeed,3) end
+    if info.level then accept("max",info.level<1 and 100 or 50*info.level*info.level+50*info.level,3) end
+    return info
+end
+local function report(share)
+    if busy then return end
+    if type(http) ~= "function" then status.Text = "HTTP externo indisponível neste ambiente."; return end
+    local code = codeBox.Text:gsub("%s+","")
+    if #code ~= 64 or code:find("[^a-f0-9]") then status.Text = "Insira o código privado válido."; return end
+    local payload = {p_code=code,p_share=share}
+    if share then
+        local s=values()
+        payload.p_size=s.max
+        payload.p_current_size=s.current
+        payload.p_multiplier=s.multi
+        payload.p_speed=s.speed
+        payload.p_eat_speed=s.eat
+        payload.p_upgrade_level=s.level
+    end
+    busy = true
+    status.Text = "Enviando..."
+    task.spawn(function()
+        local ok,res=pcall(http,{
+            Url=endpoint,Method="POST",
+            Headers={["apikey"]=publicKey,["Content-Type"]="application/json"},
+            Body=HttpService:JSONEncode(payload)
+        })
+        busy=false
+        if not ok or type(res)~="table" then status.Text="Falha de conexão.";return end
+        if tonumber(res.StatusCode)~=200 then
+            status.Text="Resposta HTTP "..tostring(res.StatusCode or "?")..". Verifique a ativação."
+            return
+        end
+        if tostring(res.Body):match("^%s*true%s*$") then
+            status.Text=share and "Status enviado. Atualize seu painel." or "Compartilhamento retirado."
+            if not share then codeBox.Text="" end
+        else status.Text="Aguarde 10 segundos e tente novamente." end
+    end)
+end
+send.Activated:Connect(function() report(true) end)
+stop.Activated:Connect(function() report(false) end)
