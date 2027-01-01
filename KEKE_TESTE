@@ -1,6 +1,7 @@
 -- Teste independente, duas contas cadastradas.
--- Não altera o jogo, não lê outros jogadores, não envia automaticamente dados.
--- O usuário precisa clicar em "Enviar meu status" a cada teste.
+-- Não altera o jogo nem lê outros jogadores.
+-- O envio periódico começa apenas após ativação explícita nesta sessão.
+-- O indicador minimizado permanece visível e permite parar.
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local me = Players.LocalPlayer
@@ -20,8 +21,8 @@ gui.Name = "ETWOptInTest"
 gui.ResetOnSpawn = false
 gui.Parent = pg
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(330, 258)
-panel.Position = UDim2.new(0.5, -165, 0.5, -129)
+panel.Size = UDim2.fromOffset(330, 292)
+panel.Position = UDim2.new(0.5, -165, 0.5, -146)
 panel.BackgroundColor3 = Color3.fromRGB(24,27,31)
 panel.Parent = gui
 local function item(class, y, h, content)
@@ -37,15 +38,59 @@ local function item(class, y, h, content)
     obj.Parent = panel
     return obj
 end
-item("TextLabel", 10, 30, "ETW · Teste de compartilhamento")
-item("TextLabel", 44, 48, "Ao enviar, você compartilha apenas os dados desta conta com seu painel Supabase.")
+item("TextLabel", 10, 30, "ETW · Compartilhamento")
+item("TextLabel", 44, 48, "Envie somente os dados desta conta ao painel, a cada 30 segundos, enquanto estiver ativo.")
 local codeBox = item("TextBox", 96, 35, "")
 codeBox.PlaceholderText = "Código privado de ativação (24h)"
 codeBox.ClearTextOnFocus = false
-local send = item("TextButton", 137, 34, "Enviar meu status")
-local stop = item("TextButton", 175, 30, "Retirar compartilhamento")
-local status = item("TextLabel", 208, 37, "Nenhum dado enviado.")
-local busy = false
+local send = item("TextButton", 137, 34, "Ativar envio a cada 30s")
+local stop = item("TextButton", 175, 30, "Parar e retirar compartilhamento")
+local minimize = item("TextButton", 211, 28, "Minimizar")
+local status = item("TextLabel", 244, 36, "Desativado. Nenhum dado enviado.")
+
+local indicator = Instance.new("TextButton")
+indicator.Name = "ETWSharingIndicator"
+indicator.Position = UDim2.new(1,-144,1,-52)
+indicator.Size = UDim2.fromOffset(132,38)
+indicator.BackgroundColor3 = Color3.fromRGB(36,42,48)
+indicator.TextColor3 = Color3.fromRGB(243,243,245)
+indicator.TextSize = 12
+indicator.Font = Enum.Font.GothamBold
+indicator.Text = "ETW · Desativado"
+indicator.Visible = false
+indicator.Parent = gui
+local miniStop = Instance.new("TextButton")
+miniStop.Position = UDim2.new(1,-144,1,-92)
+miniStop.Size = UDim2.fromOffset(132,32)
+miniStop.BackgroundColor3 = Color3.fromRGB(100,42,45)
+miniStop.TextColor3 = Color3.new(1,1,1)
+miniStop.TextSize = 12
+miniStop.Text = "Parar envio"
+miniStop.Visible = false
+miniStop.Parent = gui
+
+local alive, active, busy, stopping = true, false, false, false
+local token = nil
+local generation = 0
+local function renderIndicator()
+    if not alive then return end
+    indicator.Text = active and "ETW · Ativo (30s)" or (stopping and "ETW · Parando" or "ETW · Desativado")
+    indicator.BackgroundColor3 = active and Color3.fromRGB(29,93,65) or Color3.fromRGB(36,42,48)
+    miniStop.Visible = indicator.Visible and (active or stopping)
+end
+local function setMinimized(minimized)
+    panel.Visible = not minimized
+    indicator.Visible = minimized
+    renderIndicator()
+end
+minimize.Activated:Connect(function() setMinimized(true) end)
+indicator.Activated:Connect(function() setMinimized(false) end)
+gui.Destroying:Connect(function()
+    alive=false
+    active=false
+    generation=generation+1
+    token=nil
+end)
 local function values()
     local info, rank = {}, {}
     local function accept(k,v,r)
@@ -71,11 +116,9 @@ local function values()
     if info.level then accept("max",info.level<1 and 100 or 50*info.level*info.level+50*info.level,3) end
     return info
 end
-local function report(share)
-    if busy then return end
-    if type(http) ~= "function" then status.Text = "HTTP externo indisponível neste ambiente."; return end
-    local code = codeBox.Text:gsub("%s+","")
-    if #code ~= 64 or code:find("[^a-f0-9]") then status.Text = "Insira o código privado válido."; return end
+local function report(code, share)
+    if not alive then return false, "Janela encerrada." end
+    if type(http) ~= "function" then return false, "HTTP indisponível neste ambiente." end
     local payload = {p_code=code,p_share=share}
     if share then
         local s=values()
@@ -87,24 +130,93 @@ local function report(share)
         payload.p_upgrade_level=s.level
     end
     busy = true
-    status.Text = "Enviando..."
-    task.spawn(function()
-        local ok,res=pcall(http,{
+    local ok,res=pcall(function()
+        return http({
             Url=endpoint,Method="POST",
             Headers={["apikey"]=publicKey,["Content-Type"]="application/json"},
             Body=HttpService:JSONEncode(payload)
         })
-        busy=false
-        if not ok or type(res)~="table" then status.Text="Falha de conexão.";return end
-        if tonumber(res.StatusCode)~=200 then
-            status.Text="Resposta HTTP "..tostring(res.StatusCode or "?")..". Verifique a ativação."
-            return
+    end)
+    busy=false
+    if not ok or type(res)~="table" then return false,"Falha de conexão." end
+    local responseCode = tonumber(res.StatusCode)
+    if responseCode~=200 then
+        return false,"HTTP "..tostring(responseCode or "?")..". Verifique a ativação.",responseCode
+    end
+    if tostring(res.Body):match("^%s*true%s*$") then
+        return true
+    end
+    return false,"Aguarde 10 segundos e tente novamente."
+end
+
+local function requestStop()
+    if not alive or stopping then return end
+    active=false
+    generation=generation+1
+    stopping=true
+    renderIndicator()
+    status.Text="Envio interrompido. Retirando compartilhamento..."
+    local savedToken=token
+    task.spawn(function()
+        while alive and busy do task.wait(0.1) end
+        if not alive then return end
+        local ok,msg
+        if savedToken then ok,msg=report(savedToken,false) else ok=true end
+        if not alive then return end
+        stopping=false
+        if ok then
+            token=nil
+            codeBox.Text=""
+            status.Text="Compartilhamento retirado."
+        else
+            status.Text="Envio local parado; retirada não confirmada. "..(msg or "")
         end
-        if tostring(res.Body):match("^%s*true%s*$") then
-            status.Text=share and "Status enviado. Atualize seu painel." or "Compartilhamento retirado."
-            if not share then codeBox.Text="" end
-        else status.Text="Aguarde 10 segundos e tente novamente." end
+        send.Text="Ativar envio a cada 30s"
+        setMinimized(false)
     end)
 end
-send.Activated:Connect(function() report(true) end)
-stop.Activated:Connect(function() report(false) end)
+stop.Activated:Connect(requestStop)
+miniStop.Activated:Connect(requestStop)
+
+send.Activated:Connect(function()
+    if not alive or active or busy or stopping then return end
+    local code=codeBox.Text:gsub("%s+","")
+    if #code~=64 or code:find("[^a-f0-9]") then status.Text="Insira o código privado válido.";return end
+    token=code
+    codeBox.Text=""
+    generation=generation+1
+    local myGeneration=generation
+    status.Text="Validando ativação..."
+    task.spawn(function()
+        if not alive or generation~=myGeneration then return end
+        local ok,msg=report(code,true)
+        if not alive or generation~=myGeneration then return end
+        if not ok then
+            token=nil
+            status.Text=msg or "Não foi possível ativar."
+            return
+        end
+        active=true
+        send.Text="Compartilhamento ativo"
+        status.Text="Status enviado. Atualização a cada 30 segundos."
+        setMinimized(true)
+        while alive and active and generation==myGeneration do
+            task.wait(30)
+            if not alive or not active or generation~=myGeneration then break end
+            local sent,err,httpCode=report(code,true)
+            if not alive or generation~=myGeneration then break end
+            if sent then
+                status.Text="Último envio: "..os.date("%H:%M:%S")
+            else
+                status.Text=err or "Envio falhou."
+                if httpCode and httpCode>=400 and httpCode<500 and httpCode~=429 then
+                    active=false
+                    send.Text="Ativar envio a cada 30s"
+                    setMinimized(false)
+                    break
+                end
+            end
+        end
+        renderIndicator()
+    end)
+end)
