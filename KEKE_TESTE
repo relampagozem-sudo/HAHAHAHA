@@ -1,6 +1,6 @@
 -- Teste independente, duas contas cadastradas.
 -- Não altera o jogo nem lê outros jogadores.
--- O envio periódico começa apenas após ativação explícita nesta sessão.
+-- Ativação explícita, com opção de lembrar este aparelho por até 24 horas.
 -- O indicador minimizado permanece visível e permite parar.
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
@@ -21,8 +21,8 @@ gui.Name = "ETWOptInTest"
 gui.ResetOnSpawn = false
 gui.Parent = pg
 local panel = Instance.new("Frame")
-panel.Size = UDim2.fromOffset(330, 292)
-panel.Position = UDim2.new(0.5, -165, 0.5, -146)
+panel.Size = UDim2.fromOffset(330, 330)
+panel.Position = UDim2.new(0.5, -165, 0.5, -165)
 panel.BackgroundColor3 = Color3.fromRGB(24,27,31)
 panel.Parent = gui
 local function item(class, y, h, content)
@@ -43,10 +43,11 @@ item("TextLabel", 44, 48, "Envie somente os dados desta conta ao painel, a cada 
 local codeBox = item("TextBox", 96, 35, "")
 codeBox.PlaceholderText = "Código privado de ativação (24h)"
 codeBox.ClearTextOnFocus = false
-local send = item("TextButton", 137, 34, "Ativar envio a cada 30s")
-local stop = item("TextButton", 175, 30, "Parar e retirar compartilhamento")
-local minimize = item("TextButton", 211, 28, "Minimizar")
-local status = item("TextLabel", 244, 36, "Desativado. Nenhum dado enviado.")
+local rememberButton = item("TextButton", 137, 30, "Lembrar neste aparelho (24h): NÃO")
+local send = item("TextButton", 172, 34, "Ativar envio a cada 30s")
+local stop = item("TextButton", 211, 30, "Parar e retirar compartilhamento")
+local minimize = item("TextButton", 246, 28, "Minimizar")
+local status = item("TextLabel", 279, 40, "Desativado. Nenhum dado enviado.")
 
 local indicator = Instance.new("TextButton")
 indicator.Name = "ETWSharingIndicator"
@@ -69,14 +70,57 @@ miniStop.Text = "Parar envio"
 miniStop.Visible = false
 miniStop.Parent = gui
 
-local alive, active, busy, stopping = true, false, false, false
+local alive, active, busy, stopping, starting = true, false, false, false, false
 local token = nil
 local generation = 0
+local remembered = false
+local localConfig = "ETW_consent_" .. tostring(me.UserId) .. ".json"
+local canStore = type(readfile) == "function" and type(writefile) == "function"
+local function validCode(code)
+    return type(code)=="string" and #code==64 and not code:find("[^a-f0-9]")
+end
+local function saveConsent(code, expires)
+    if not canStore then return false end
+    local raw = HttpService:JSONEncode({consent=true,account=me.UserId,code=code,expires=expires})
+    local ok = pcall(writefile,localConfig,raw)
+    if not ok then return false end
+    local readOk, stored = pcall(readfile,localConfig)
+    return readOk and stored==raw
+end
+local function clearConsent()
+    if not canStore then return true end
+    local ok = pcall(writefile,localConfig,'{"consent":false}')
+    local readOk, stored = pcall(readfile,localConfig)
+    if ok and readOk and stored=='{"consent":false}' then return true end
+    if type(delfile)=="function" then
+        local deleted=pcall(delfile,localConfig)
+        if deleted then return true end
+    end
+    return false
+end
+local function loadConsent()
+    if not canStore then return nil end
+    local ok,raw = pcall(readfile,localConfig)
+    if not ok then return nil end
+    local decoded,data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not decoded or type(data)~="table" or data.consent~=true or data.account~=me.UserId then return nil end
+    if not validCode(data.code) or type(data.expires)~="number" or data.expires<=os.time() then
+        clearConsent()
+        return nil
+    end
+    return data
+end
+rememberButton.Activated:Connect(function()
+    if active or busy or stopping or starting then return end
+    if not canStore then status.Text="Este ambiente não permite lembrar a ativação.";return end
+    remembered=not remembered
+    rememberButton.Text="Lembrar neste aparelho (24h): "..(remembered and "SIM" or "NÃO")
+end)
 local function renderIndicator()
     if not alive then return end
-    indicator.Text = active and "ETW · Ativo (30s)" or (stopping and "ETW · Parando" or "ETW · Desativado")
+    indicator.Text = active and "ETW · Ativo (30s)" or (stopping and "ETW · Parando" or (starting and "ETW · Conectando" or "ETW · Desativado"))
     indicator.BackgroundColor3 = active and Color3.fromRGB(29,93,65) or Color3.fromRGB(36,42,48)
-    miniStop.Visible = indicator.Visible and (active or stopping)
+    miniStop.Visible = indicator.Visible and (active or stopping or starting)
 end
 local function setMinimized(minimized)
     panel.Visible = not minimized
@@ -152,11 +196,15 @@ end
 local function requestStop()
     if not alive or stopping then return end
     active=false
+    starting=false
     generation=generation+1
     stopping=true
     renderIndicator()
     status.Text="Envio interrompido. Retirando compartilhamento..."
     local savedToken=token
+    local erased=clearConsent()
+    remembered=false
+    rememberButton.Text="Lembrar neste aparelho (24h): NÃO"
     task.spawn(function()
         while alive and busy do task.wait(0.1) end
         if not alive then return end
@@ -167,7 +215,7 @@ local function requestStop()
         if ok then
             token=nil
             codeBox.Text=""
-            status.Text="Compartilhamento retirado."
+            status.Text=erased and "Compartilhamento retirado." or "Envio parado, mas não foi possível limpar a ativação local. Revogue o código no Supabase."
         else
             status.Text="Envio local parado; retirada não confirmada. "..(msg or "")
         end
@@ -178,39 +226,58 @@ end
 stop.Activated:Connect(requestStop)
 miniStop.Activated:Connect(requestStop)
 
-send.Activated:Connect(function()
-    if not alive or active or busy or stopping then return end
-    local code=codeBox.Text:gsub("%s+","")
-    if #code~=64 or code:find("[^a-f0-9]") then status.Text="Insira o código privado válido.";return end
+local function startSharing(code, remember, expires, fromSaved)
+    if not alive or active or busy or stopping or starting then return end
+    if not validCode(code) then status.Text="Insira o código privado válido.";return end
     token=code
     codeBox.Text=""
     generation=generation+1
     local myGeneration=generation
+    starting=true
     status.Text="Validando ativação..."
+    renderIndicator()
     task.spawn(function()
         if not alive or generation~=myGeneration then return end
-        local ok,msg=report(code,true)
+        local ok,msg,httpCode=report(code,true)
+        if fromSaved and not ok and not httpCode and alive and generation==myGeneration then
+            task.wait(12)
+            if alive and generation==myGeneration then ok,msg,httpCode=report(code,true) end
+        end
         if not alive or generation~=myGeneration then return end
+        starting=false
         if not ok then
             token=nil
+            if httpCode and httpCode>=400 and httpCode<500 and httpCode~=429 then clearConsent() end
             status.Text=msg or "Não foi possível ativar."
+            setMinimized(false)
             return
         end
         active=true
         send.Text="Compartilhamento ativo"
-        status.Text="Status enviado. Atualização a cada 30 segundos."
-        setMinimized(true)
+        local saved = not remember or fromSaved or saveConsent(code,expires)
+        status.Text=saved and "Status enviado. Atualização a cada 30 segundos." or "Status enviado, mas não foi possível lembrar neste aparelho."
+        setMinimized(saved)
         while alive and active and generation==myGeneration do
             task.wait(30)
             if not alive or not active or generation~=myGeneration then break end
-            local sent,err,httpCode=report(code,true)
+            if os.time()>=expires then
+                active=false
+                clearConsent()
+                token=nil
+                send.Text="Ativar envio a cada 30s"
+                status.Text="Ativação expirada."
+                setMinimized(false)
+                break
+            end
+            local sent,err,response=report(code,true)
             if not alive or generation~=myGeneration then break end
             if sent then
                 status.Text="Último envio: "..os.date("%H:%M:%S")
             else
                 status.Text=err or "Envio falhou."
-                if httpCode and httpCode>=400 and httpCode<500 and httpCode~=429 then
+                if response and response>=400 and response<500 and response~=429 then
                     active=false
+                    clearConsent()
                     send.Text="Ativar envio a cada 30s"
                     setMinimized(false)
                     break
@@ -219,4 +286,19 @@ send.Activated:Connect(function()
         end
         renderIndicator()
     end)
+end
+
+send.Activated:Connect(function()
+    if active or busy or stopping or starting then return end
+    local code=codeBox.Text:gsub("%s+","")
+    startSharing(code,remembered,os.time()+86400,false)
 end)
+
+-- Só retoma se este mesmo aparelho optou explicitamente por lembrar a ativação.
+local stored=loadConsent()
+if stored then
+    remembered=true
+    rememberButton.Text="Lembrar neste aparelho (24h): SIM"
+    setMinimized(true)
+    startSharing(stored.code,true,stored.expires,true)
+end
